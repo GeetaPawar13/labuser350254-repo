@@ -1,0 +1,142 @@
+name: Build and Push Docker Image
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      WIZ_CLIENT_ID: ${{ secrets.WIZ_CLIENT_ID }}
+      WIZ_CLIENT_SECRET: ${{ secrets.WIZ_CLIENT_SECRET }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: '24'
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Run Gulp build
+        run: npm run build
+
+      - name: Build and push latest Docker image
+        env:
+          REGISTRY: ${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.us-east-1.amazonaws.com
+          REPOSITORY: "prime-website"
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          cd dist
+          IMAGE_TAG=$REGISTRY/$REPOSITORY:${COMMIT_SHA}
+          echo "Building Docker image with tag $IMAGE_TAG"
+          docker build -t $IMAGE_TAG .
+
+      - name: Download Wiz CLI
+        run: curl -o wizcli https://downloads.wiz.io/v1/wizcli/latest/wizcli-linux-amd64 && chmod +x wizcli
+
+      - name: Run Wiz CLI image scan
+        id: scan
+        run: |
+          mkdir -p $WIZ_DIR
+          ./wizcli scan container-image $REGISTRY/$REPOSITORY:${COMMIT_SHA} --policies ${LEARNER_ID}-vuln-block
+        continue-on-error: false
+        env:
+          REGISTRY: ${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.us-east-1.amazonaws.com
+          REPOSITORY: "prime-website"
+          COMMIT_SHA: ${{ github.sha }}
+          LEARNER_ID: ${{ secrets.LEARNER_ID }}
+          WIZ_DIR: ${{ github.workspace }}/.wiz
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/my-github-actions-role
+          aws-region: us-east-1
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+        with:
+          registry: ${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.us-east-1.amazonaws.com
+
+      - name: Push the tagged Docker image to Amazon ECR
+        env:
+          REGISTRY: ${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.us-east-1.amazonaws.com
+          REPOSITORY: "prime-website"
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          cd dist
+          IMAGE_TAG=$REGISTRY/$REPOSITORY:${COMMIT_SHA}
+          docker push $IMAGE_TAG
+
+      - name: Verify Docker image
+        env:
+          REGISTRY: ${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.us-east-1.amazonaws.com
+          REPOSITORY: "prime-website"
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          REPOSITORY_URI=$REGISTRY/$REPOSITORY
+          IMAGE_TAG=$REPOSITORY_URI:${COMMIT_SHA}
+          echo "Pulling Docker image with URI: $IMAGE_TAG"
+          docker pull $IMAGE_TAG
+
+      - name: Deploy to Amazon ECS
+        env:
+          AWS_REGION: "us-east-1"
+          CLUSTER: "prime-labuser350254"
+          SERVICE: "PrimeWebsite"
+          REPOSITORY: "prime-website"
+          COMMIT_SHA: ${{ github.sha }}
+          ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+        run: |
+          IMAGE_URI=$ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com/$REPOSITORY:$COMMIT_SHA
+          # Copy the current task definition, swap in the new image, and register it as a new revision
+          aws ecs describe-task-definition --task-definition prime-website --query taskDefinition > task-def.json
+          jq --arg IMAGE "$IMAGE_URI" '.containerDefinitions[0].image = $IMAGE
+            | del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .compatibilities, .registeredAt, .registeredBy)' \
+            task-def.json > new-task-def.json
+          TASK_DEF_ARN=$(aws ecs register-task-definition --cli-input-json file://new-task-def.json \
+            --query taskDefinition.taskDefinitionArn --output text)
+          # Run one task with the new revision, and wait until it's up
+          aws ecs update-service --cluster $CLUSTER --service $SERVICE \
+            --task-definition $TASK_DEF_ARN --desired-count 1 > /dev/null
+          echo "Waiting for $SERVICE to finish deploying..."
+          aws ecs wait services-stable --cluster $CLUSTER --services $SERVICE
+
+      - name: Show the website address
+        env:
+          AWS_REGION: "us-east-1"
+          CLUSTER: "prime-labuser350254"
+          SERVICE: "PrimeWebsite"
+        run: |
+          TASK_ARN=$(aws ecs list-tasks --cluster $CLUSTER --service-name $SERVICE \
+            --desired-status RUNNING --query 'taskArns[0]' --output text)
+          ENI_ID=$(aws ecs describe-tasks --cluster $CLUSTER --tasks $TASK_ARN \
+            --query "tasks[0].attachments[0].details[?name=='networkInterfaceId'].value" --output text)
+          PUBLIC_IP=$(aws ec2 describe-network-interfaces --network-interface-ids $ENI_ID \
+            --query 'NetworkInterfaces[0].Association.PublicIp' --output text)
+          echo "Website: http://$PUBLIC_IP:3000"
+          echo "### Website: http://$PUBLIC_IP:3000" >> $GITHUB_STEP_SUMMARY
+
+      - name: Run Wiz CLI image tag
+        env:
+          ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+          AWS_REGION: "us-east-1"
+          REPOSITORY: "prime-website"
+          COMMIT_SHA: ${{ github.sha }}
+          WIZ_DIR: ${{ github.workspace }}/.wiz
+          WIZ_CLIENT_ID: ${{ secrets.WIZ_CLIENT_ID }}
+          WIZ_CLIENT_SECRET: ${{ secrets.WIZ_CLIENT_SECRET }}
+        run: |
+          IMAGE_URI=$ACCOUNT_ID.dkr.ecr.us-east-1.amazonaws.com/$REPOSITORY:$COMMIT_SHA
+          ./wizcli tag $IMAGE_URI    
